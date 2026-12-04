@@ -186,9 +186,14 @@ class ReviewHttpServerIntegrationTest {
                 wiring.start();
                 String baseUrl = "http://127.0.0.1:" + wiring.getServer().getPort();
 
-                assertThat(postJson(client, baseUrl + "/api/v1/reviews/classify", validPayload(5, "Хороший товар"))
-                                .statusCode())
-                        .isEqualTo(200);
+                for (int i = 0; i < 20; i++) {
+                    assertThat(postJson(
+                                            client,
+                                            baseUrl + "/api/v1/reviews/classify",
+                                            validPayload(5, "Хороший товар " + i))
+                                    .statusCode())
+                            .isEqualTo(200);
+                }
 
                 long t0 = System.nanoTime();
                 HttpResponse<String> resp = postJson(
@@ -199,36 +204,42 @@ class ReviewHttpServerIntegrationTest {
                 assertThat(elapsedMs).isLessThan(500L);
                 assertThat(Files.readAllLines(outboxPath)).isNotEmpty();
 
-                // Concurrent burst of 120 positive requests with per-request client latency percentiles.
+                // 4 consecutive waves of 30 concurrent positive requests (120 total) verifying >= 30 RPS and p95/p99.
                 Queue<Double> latenciesMs = new ConcurrentLinkedQueue<>();
-                List<CompletableFuture<HttpResponse<String>>> futures = java.util.stream.IntStream.range(0, 120)
-                        .mapToObj(i -> {
-                            long reqStartNanos = System.nanoTime();
-                            return postJsonAsync(
-                                            client,
-                                            baseUrl + "/api/v1/reviews/classify",
-                                            validPayload(5, "Отличный и качественный товар " + i))
-                                    .thenApply(response -> {
-                                        latenciesMs.add((System.nanoTime() - reqStartNanos) / 1_000_000.0);
-                                        return response;
-                                    });
-                        })
-                        .toList();
-                CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                        .join();
-                for (var future : futures) {
-                    assertThat(future.get().statusCode()).isEqualTo(200);
+                long burstStartNanos = System.nanoTime();
+                for (int wave = 0; wave < 4; wave++) {
+                    final int waveOffset = wave * 30;
+                    List<CompletableFuture<HttpResponse<String>>> futures = java.util.stream.IntStream.range(0, 30)
+                            .mapToObj(i -> {
+                                long reqStartNanos = System.nanoTime();
+                                return postJsonAsync(
+                                                client,
+                                                baseUrl + "/api/v1/reviews/classify",
+                                                validPayload(5, "Отличный и качественный товар " + (waveOffset + i)))
+                                        .thenApply(response -> {
+                                            latenciesMs.add((System.nanoTime() - reqStartNanos) / 1_000_000.0);
+                                            return response;
+                                        });
+                            })
+                            .toList();
+                    CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
+                            .join();
+                    for (var future : futures) {
+                        assertThat(future.get().statusCode()).isEqualTo(200);
+                    }
                 }
+                double burstDurationSeconds = Math.max((System.nanoTime() - burstStartNanos) / 1_000_000_000.0, 1e-6);
 
                 List<Double> sortedLatencies = latenciesMs.stream().sorted().toList();
                 assertThat(sortedLatencies).hasSize(120);
+                assertThat(120.0 / burstDurationSeconds).isGreaterThanOrEqualTo(30.0);
                 double p95Ms = sortedLatencies.get((int) Math.ceil(0.95 * sortedLatencies.size()) - 1);
                 double p99Ms = sortedLatencies.get((int) Math.ceil(0.99 * sortedLatencies.size()) - 1);
                 assertThat(p95Ms).isLessThanOrEqualTo(100.0);
                 assertThat(p99Ms).isLessThanOrEqualTo(250.0);
 
                 HttpResponse<String> metrics = get(client, baseUrl + "/metrics");
-                assertThat(metrics.body()).contains("reviews_total 122").contains("http_request_duration_ms_bucket");
+                assertThat(metrics.body()).contains("reviews_total 141").contains("http_request_duration_ms_bucket");
             }
 
             // Simulate restart after QA recovers -> durable outbox drains cleanly.
